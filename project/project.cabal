@@ -27,6 +27,7 @@ library
   exposed-modules:
       BinomialTree
       BlackScholes
+      ChunkLSM
       LSM
       Option
   other-modules:

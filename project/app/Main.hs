@@ -6,19 +6,24 @@ import System.Random (mkStdGen)
 
 import BinomialTree
 import BlackScholes
+import ChunkLSM
 import LSM
 import Option
 
 main :: IO ()
 main = do
   args <- getArgs
-  let names = if null args then ["blackScholes", "binomialTree", "lsm"] else args
-  forM_ names (\name -> putStrLn (name ++ ": " ++ price name))
+  let (chunks, nameArgs) = case args of
+        "--chunks" : chunksArg : rest -> (read chunksArg, rest)
+        _ -> (16, args)
+  let names = if null nameArgs then ["blackScholes", "binomialTree", "lsm", "chunkLsm"] else nameArgs
+  forM_ names (\name -> putStrLn (name ++ ": " ++ price chunks name))
   where
-    price "blackScholes" = show (blackScholes Put params)
-    price "binomialTree" = show (binomialTree Put params exerciseDates stepsPerDate)
-    price "lsm" = show (lsm Put params exerciseDates paths (mkStdGen seed))
-    price name = error ("unknown algorithm: " ++ name)
+    price _ "blackScholes" = show (blackScholes Put params)
+    price _ "binomialTree" = show (binomialTree Put params exerciseDates stepsPerDate)
+    price _ "lsm" = show (lsm Put params exerciseDates paths (mkStdGen seed))
+    price chunks "chunkLsm" = show (chunkLsm Put params exerciseDates chunks paths (mkStdGen seed))
+    price _ name = error ("unknown algorithm: " ++ name)
 
     params = Params 36 40 0.06 0.2 1
     exerciseDates = 50
