@@ -24,10 +24,12 @@ dependencies:
 - erf
 - linear
 - mwc-random
+- parallel
 - random
 - vector
 
 ghc-options:
+- -O2
 - -Wall
 - -Wcompat
 - -Widentities

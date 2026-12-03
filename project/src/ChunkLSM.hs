@@ -4,12 +4,13 @@ module ChunkLSM
   , pathsPerChunk
   , chunkStockPrices
   , allChunkStockPrices
-  , summedNormalEquations
+  , chunkNormalEquations
   , allChunkStepBack
   , allChunkEstimatedOptionPrice
   , chunkLsm
   ) where
 
+import Control.Parallel.Strategies (Strategy, withStrategy)
 import Data.List (transpose, unfoldr)
 import qualified Data.Vector.Unboxed as V
 import Linear (M33, V3)
@@ -33,38 +34,44 @@ chunkStockPrices params dt n chunkPaths chunkGen = stockPrices params dt chunkPa
   where
     zRows = standardNormalRows n chunkPaths chunkGen
 
-allChunkStockPrices :: Params -> Double -> Int -> Int -> Int -> StdGen -> [[V.Vector Double]]
-allChunkStockPrices params dt n chunks paths gen = zipWith (\chunkPaths chunkGen -> chunkStockPrices params dt n chunkPaths chunkGen) (pathsPerChunk chunks paths) (chunkGens chunks gen)
-
-summedNormalEquations :: [V.Vector Double] -> [V.Vector Double] -> (M33 Double, V3 Double)
-summedNormalEquations xsPerChunk ysPerChunk = (sum matrices, sum rightSides)
+allChunkStockPrices :: Strategy [[V.Vector Double]] -> Params -> Double -> Int -> Int -> Int -> StdGen -> [[V.Vector Double]]
+allChunkStockPrices strategy params dt n chunks paths gen = withStrategy strategy sRowsPerChunk
   where
-    (matrices, rightSides) = unzip (zipWith (\xs ys -> normalEquations xs ys) xsPerChunk ysPerChunk)
+    sRowsPerChunk = zipWith (\chunkPaths chunkGen -> chunkStockPrices params dt n chunkPaths chunkGen) (pathsPerChunk chunks paths) (chunkGens chunks gen)
 
-allChunkStepBack :: OptionType -> Params -> Double -> [V.Vector Double] -> [V.Vector Double] -> [V.Vector Double]
-allChunkStepBack optionType params dt sRowPerChunk vRowPerChunk
-  | inTheMoneyCount < 3 = map (\vRow -> discountRow params dt vRow) vRowPerChunk
-  | otherwise = zipWith (\sRow vRow -> decideRow optionType params dt coefficients sRow vRow) sRowPerChunk vRowPerChunk
+chunkNormalEquations :: OptionType -> Params -> V.Vector Double -> V.Vector Double -> (Int, M33 Double, V3 Double)
+chunkNormalEquations optionType params sRow vRow = (V.length xs, matrix, rightSide)
   where
-    (xsPerChunk, ysPerChunk) = unzip (zipWith (\sRow vRow -> inTheMoneyPaths optionType params sRow vRow) sRowPerChunk vRowPerChunk)
+    (xs, ys) = inTheMoneyPaths optionType params sRow vRow
+    (matrix, rightSide) = normalEquations xs ys
+
+allChunkStepBack :: Strategy [(Int, M33 Double, V3 Double)] -> Strategy [V.Vector Double] -> OptionType -> Params -> Double -> [V.Vector Double] -> [V.Vector Double] -> [V.Vector Double]
+allChunkStepBack normalEquationsStrategy valuesStrategy optionType params dt sRowPerChunk vRowPerChunk
+  | inTheMoneyCount < 3 = withStrategy valuesStrategy discountedVRowPerChunk
+  | otherwise = withStrategy valuesStrategy decidedVRowPerChunk
+  where
+    normalEquationsPerChunk = zipWith (\sRow vRow -> chunkNormalEquations optionType params sRow vRow) sRowPerChunk vRowPerChunk
+    (inTheMoneyCounts, matrices, rightSides) = unzip3 (withStrategy normalEquationsStrategy normalEquationsPerChunk)
     -- |I|
-    inTheMoneyCount = sum (map (\xs -> V.length xs) xsPerChunk)
-    (matrix, rightSide) = summedNormalEquations xsPerChunk ysPerChunk
-    coefficients = regressionCoefficients matrix rightSide
+    inTheMoneyCount = sum inTheMoneyCounts
+    coefficients = regressionCoefficients (sum matrices) (sum rightSides)
+    discountedVRowPerChunk = map (\vRow -> discountRow params dt vRow) vRowPerChunk
+    decidedVRowPerChunk = zipWith (\sRow vRow -> decideRow optionType params dt coefficients sRow vRow) sRowPerChunk vRowPerChunk
 
-allChunkEstimatedOptionPrice :: OptionType -> Params -> Double -> Int -> [[V.Vector Double]] -> (Double, Double)
-allChunkEstimatedOptionPrice optionType params dt paths sRowsPerChunk = priceAndStandardError paths (V.concat timeZeroVRowPerChunk)
+allChunkEstimatedOptionPrice :: Strategy [(Int, M33 Double, V3 Double)] -> Strategy [V.Vector Double] -> OptionType -> Params -> Double -> Int -> [[V.Vector Double]] -> (Double, Double)
+allChunkEstimatedOptionPrice normalEquationsStrategy valuesStrategy optionType params dt paths sRowsPerChunk = priceAndStandardError paths (V.concat timeZeroVRowPerChunk)
   where
     sRowPerChunkByTime = transpose sRowsPerChunk
-    lastVRowPerChunk = map (\sRow -> maturityStepBack optionType params dt sRow) (last sRowPerChunkByTime)
+    maturityStepBackPerChunk = map (\sRow -> maturityStepBack optionType params dt sRow) (last sRowPerChunkByTime)
+    lastVRowPerChunk = withStrategy valuesStrategy maturityStepBackPerChunk
     -- Vᵢ(0)
-    timeZeroVRowPerChunk = foldl' (\vRowPerChunk sRowPerChunk -> allChunkStepBack optionType params dt sRowPerChunk vRowPerChunk) lastVRowPerChunk (reverse (init sRowPerChunkByTime))
+    timeZeroVRowPerChunk = foldl' (\vRowPerChunk sRowPerChunk -> allChunkStepBack normalEquationsStrategy valuesStrategy optionType params dt sRowPerChunk vRowPerChunk) lastVRowPerChunk (reverse (init sRowPerChunkByTime))
 
-chunkLsm :: OptionType -> Params -> Int -> Int -> Int -> StdGen -> (Double, Double)
-chunkLsm optionType params exerciseDates chunks paths gen = allChunkEstimatedOptionPrice optionType params dt paths sRowsPerChunk
+chunkLsm :: Strategy [[V.Vector Double]] -> Strategy [(Int, M33 Double, V3 Double)] -> Strategy [V.Vector Double] -> OptionType -> Params -> Int -> Int -> Int -> StdGen -> (Double, Double)
+chunkLsm stockPricesStrategy normalEquationsStrategy valuesStrategy optionType params exerciseDates chunks paths gen = allChunkEstimatedOptionPrice normalEquationsStrategy valuesStrategy optionType params dt paths sRowsPerChunk
   where
     -- n = M
     n = exerciseDates
     -- Δt = T / n
     dt = maturity params / fromIntegral n
-    sRowsPerChunk = allChunkStockPrices params dt n chunks paths gen
+    sRowsPerChunk = allChunkStockPrices stockPricesStrategy params dt n chunks paths gen
